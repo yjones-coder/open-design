@@ -8,10 +8,13 @@ export const geminiAgentDef = {
     versionArgs: ['--version'],
     fallbackModels: [
       DEFAULT_MODEL_OPTION,
-      // Gemini 3 (May 2026): top-tier reasoning + fast frontier-class.
-      // Both currently ship as previews via the Gemini CLI. Issue #981.
-      { id: 'gemini-3-pro-preview', label: 'gemini-3-pro-preview' },
-      { id: 'gemini-3-flash-preview', label: 'gemini-3-flash-preview' },
+      // Gemini 3.1 Pro (May 2026): replaces deprecated gemini-3-pro-preview.
+      // 3.7 Flash is the current newest fast frontier variant; 3.6 Flash
+      // follows as the prior-generation fallback. Supersedes the retired
+      // gemini-3-flash-preview / gemini-3.1-flash-lite entries.
+      { id: 'gemini-3.1-pro-preview', label: 'gemini-3.1-pro-preview' },
+      { id: 'gemini-3.7-flash', label: 'gemini-3.7-flash' },
+      { id: 'gemini-3.6-flash', label: 'gemini-3.6-flash' },
       { id: 'gemini-2.5-pro', label: 'gemini-2.5-pro' },
       { id: 'gemini-2.5-flash', label: 'gemini-2.5-flash' },
       // Cheapest 2.5 multimodal variant; useful for high-volume / low-latency work.
