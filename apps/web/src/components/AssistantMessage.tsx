@@ -1,18 +1,36 @@
-import { Fragment, useEffect, useMemo, useState } from 'react';
-import { ToolCard } from './ToolCard';
-import { renderMarkdown } from '../runtime/markdown';
-import { projectFileUrl } from '../providers/registry';
-import { splitOnQuestionForms, type QuestionForm } from '../artifacts/question-form';
-import { QuestionFormView, parseSubmittedAnswers } from './QuestionForm';
-import { Icon } from './Icon';
-import { useT } from '../i18n';
-import { unfinishedTodosFromEvents, type TodoItem } from '../runtime/todos';
-import type { Dict } from '../i18n/types';
-import { agentDisplayName, exactAgentDisplayName } from '../utils/agentLabels';
-import { exactDateTime, messageTime, relativeTimeLong } from '../utils/chatTime';
-import type { AgentEvent, ChatMessage, ProjectFile } from '../types';
+import { Fragment, type ReactNode, useEffect, useMemo, useState } from "react";
+import { ToolCard } from "./ToolCard";
+import { renderMarkdown } from "../runtime/markdown";
+import { projectFileUrl } from "../providers/registry";
+import {
+  splitOnQuestionForms,
+  type QuestionForm,
+} from "../artifacts/question-form";
+import { stripArtifact } from "../artifacts/strip";
+import { QuestionFormView, parseSubmittedAnswers } from "./QuestionForm";
+import { Icon } from "./Icon";
+import { useT } from "../i18n";
+import { unfinishedTodosFromEvents, type TodoItem } from "../runtime/todos";
+import type { Dict } from "../i18n/types";
+import { agentDisplayName, exactAgentDisplayName } from "../utils/agentLabels";
+import {
+  exactDateTime,
+  messageTime,
+  relativeTimeLong,
+} from "../utils/chatTime";
+import type {
+  AgentEvent,
+  ChatMessage,
+  ChatMessageFeedbackChange,
+  ChatMessageFeedbackRating,
+  ChatMessageFeedbackReasonCode,
+  ProjectFile,
+} from "../types";
 
-type TranslateFn = (key: keyof Dict, vars?: Record<string, string | number>) => string;
+type TranslateFn = (
+  key: keyof Dict,
+  vars?: Record<string, string | number>
+) => string;
 
 interface Props {
   message: ChatMessage;
@@ -32,6 +50,7 @@ interface Props {
   // to AssistantMessage; ProjectView wires it into onSend.
   onSubmitForm?: (text: string) => void;
   onContinueRemainingTasks?: (todos: TodoItem[]) => void;
+  onFeedback?: (change: ChatMessageFeedbackChange) => void;
 }
 
 /**
@@ -53,21 +72,50 @@ export function AssistantMessage({
   nextUserContent,
   onSubmitForm,
   onContinueRemainingTasks,
+  onFeedback,
 }: Props) {
   const t = useT();
   const events = message.events ?? [];
   const blocks = buildBlocks(events);
-  const usage = events.find((e) => e.kind === 'usage') as
-    | Extract<AgentEvent, { kind: 'usage' }>
+  const usage = events.find((e) => e.kind === "usage") as
+    | Extract<AgentEvent, { kind: "usage" }>
     | undefined;
   const produced = message.producedFiles ?? [];
   const roleLabel = assistantRoleLabel(message, t);
+  const hasEmptyResponse = events.some(
+    (e) => e.kind === "status" && e.label === "empty_response"
+  );
   const unfinishedTodos = streaming ? [] : unfinishedTodosFromEvents(events);
+  const runSucceeded =
+    !streaming &&
+    (message.runStatus === "succeeded" || (!message.runStatus && !!message.endedAt));
   const canContinueTodos =
-    !streaming && !!isLast && unfinishedTodos.length > 0 && !!onContinueRemainingTasks;
+    !streaming &&
+    !!isLast &&
+    unfinishedTodos.length > 0 &&
+    !!onContinueRemainingTasks;
+  const showFeedback =
+    !!onFeedback &&
+    isFeedbackEligible({
+      streaming,
+      message,
+      hasEmptyResponse,
+      hasUnfinishedTodos: unfinishedTodos.length > 0,
+      hasArtifactWork: hasArtifactWorkSignal(message, produced.length),
+    });
+  const showCompletionRow =
+    showFeedback ||
+    streaming ||
+    !!message.startedAt ||
+    !!message.endedAt ||
+    !!usage ||
+    unfinishedTodos.length > 0 ||
+    hasEmptyResponse;
   // Track which forms the user submitted in this session so we lock them
   // immediately on click (without waiting for the parent to re-render).
-  const [locallySubmitted, setLocallySubmitted] = useState<Set<string>>(() => new Set());
+  const [locallySubmitted, setLocallySubmitted] = useState<Set<string>>(
+    () => new Set()
+  );
 
   return (
     <div className="msg assistant">
@@ -77,10 +125,13 @@ export function AssistantMessage({
       </div>
       <div className="assistant-flow">
         {blocks.length === 0 && streaming ? (
-          <WaitingPill startedAt={message.startedAt} latestStatus={latestStatusLabel(events)} />
+          <WaitingPill
+            startedAt={message.startedAt}
+            latestStatus={latestStatusLabel(events)}
+          />
         ) : null}
         {blocks.map((b, i) => {
-          if (b.kind === 'text')
+          if (b.kind === "text")
             return (
               <ProseBlock
                 key={i}
@@ -99,19 +150,22 @@ export function AssistantMessage({
                 }}
               />
             );
-          if (b.kind === 'thinking') return <ThinkingBlock key={i} text={b.text} />;
-          if (b.kind === 'tool-group') {
+          if (b.kind === "thinking")
+            return <ThinkingBlock key={i} text={b.text} />;
+          if (b.kind === "tool-group") {
             return (
               <ToolGroupCard
                 key={i}
                 items={b.items}
                 runStreaming={streaming}
+                runSucceeded={runSucceeded}
                 projectFileNames={projectFileNames}
                 onRequestOpenFile={onRequestOpenFile}
               />
             );
           }
-          if (b.kind === 'status') return <StatusPill key={i} label={b.label} detail={b.detail} />;
+          if (b.kind === "status")
+            return <StatusPill key={i} label={b.label} detail={b.detail} />;
           return null;
         })}
         {!streaming && produced.length > 0 && projectId ? (
@@ -128,52 +182,158 @@ export function AssistantMessage({
             onContinue={() => onContinueRemainingTasks?.(unfinishedTodos)}
           />
         ) : null}
-        <AssistantFooter
-          streaming={streaming}
-          startedAt={message.startedAt}
-          endedAt={message.endedAt}
-          usage={usage}
-          hasUnfinishedTodos={unfinishedTodos.length > 0}
-        />
+        {showCompletionRow ? (
+          <div className="assistant-completion-row">
+            {showFeedback ? (
+              <AssistantFeedback
+                feedback={message.feedback}
+                onFeedback={onFeedback}
+                footerProps={{
+                  streaming,
+                  startedAt: message.startedAt,
+                  endedAt: message.endedAt,
+                  usage,
+                  hasUnfinishedTodos: unfinishedTodos.length > 0,
+                  hasEmptyResponse,
+                  forceVisible: true,
+                }}
+              />
+            ) : (
+              <AssistantFooter
+                streaming={streaming}
+                startedAt={message.startedAt}
+                endedAt={message.endedAt}
+                usage={usage}
+                hasUnfinishedTodos={unfinishedTodos.length > 0}
+                hasEmptyResponse={hasEmptyResponse}
+              />
+            )}
+          </div>
+        ) : null}
       </div>
     </div>
   );
 }
 
-function MessageTimestamp({ message, t }: { message: ChatMessage; t: TranslateFn }) {
+function isFeedbackEligible({
+  streaming,
+  message,
+  hasEmptyResponse,
+  hasUnfinishedTodos,
+  hasArtifactWork,
+}: {
+  streaming: boolean;
+  message: ChatMessage;
+  hasEmptyResponse: boolean;
+  hasUnfinishedTodos: boolean;
+  hasArtifactWork: boolean;
+}): boolean {
+  if (streaming || hasEmptyResponse || hasUnfinishedTodos) return false;
+  if (!hasArtifactWork) return false;
+  if (message.runStatus) return message.runStatus === "succeeded";
+  return !!message.endedAt;
+}
+
+function hasArtifactWorkSignal(message: ChatMessage, producedFileCount: number): boolean {
+  if (producedFileCount > 0) return true;
+  if (message.content.includes("<artifact")) return true;
+  if (hasLiveArtifactMutation(message.events ?? [])) return true;
+  return hasSuccessfulFileMutation(message.events ?? []);
+}
+
+function hasLiveArtifactMutation(events: AgentEvent[]): boolean {
+  return events.some((event) => {
+    if (event.kind !== "live_artifact") return false;
+    return event.action === "created" || event.action === "updated";
+  });
+}
+
+function hasSuccessfulFileMutation(events: AgentEvent[]): boolean {
+  const errorByToolId = new Map<string, boolean>();
+  for (const event of events) {
+    if (event.kind === "tool_result") {
+      errorByToolId.set(event.toolUseId, event.isError);
+    }
+  }
+  return events.some((event) => {
+    if (event.kind !== "tool_use") return false;
+    if (!isFileMutationToolName(event.name)) return false;
+    return errorByToolId.get(event.id) !== true;
+  });
+}
+
+function isFileMutationToolName(name: string): boolean {
+  return (
+    name === "Write" ||
+    name === "write" ||
+    name === "create_file" ||
+    name === "Edit" ||
+    name === "str_replace_edit"
+  );
+}
+
+function MessageTimestamp({
+  message,
+  t,
+}: {
+  message: ChatMessage;
+  t: TranslateFn;
+}) {
   const ts = messageTime(message);
   if (!ts) return null;
   return (
-    <time className="msg-time" dateTime={new Date(ts).toISOString()} title={exactDateTime(ts)}>
+    <time
+      className="msg-time"
+      dateTime={new Date(ts).toISOString()}
+      title={exactDateTime(ts)}
+    >
       {relativeTimeLong(ts, t)}
     </time>
   );
 }
 
-export function assistantRoleLabel(message: ChatMessage, t: TranslateFn): string {
+export function assistantRoleLabel(
+  message: ChatMessage,
+  t: TranslateFn
+): string {
   const model = assistantModelDetail(message);
   const fromName = message.agentName?.trim();
-  if (fromName) return appendRoleModel(exactAgentDisplayName(fromName) ?? fromName, model);
+  if (fromName)
+    return appendRoleModel(exactAgentDisplayName(fromName) ?? fromName, model);
   const fromId = agentDisplayName(message.agentId);
   if (fromId) return appendRoleModel(fromId, model);
   const starting = message.events?.find(
-    (e) => e.kind === 'status' && e.label === 'starting' && e.detail,
-  ) as Extract<AgentEvent, { kind: 'status' }> | undefined;
-  return appendRoleModel(agentDisplayName(starting?.detail) ?? t('assistant.role'), model);
+    (e) => e.kind === "status" && e.label === "starting" && e.detail
+  ) as Extract<AgentEvent, { kind: "status" }> | undefined;
+  return appendRoleModel(
+    agentDisplayName(starting?.detail) ?? t("assistant.role"),
+    model
+  );
 }
 
 function assistantModelDetail(message: ChatMessage): string | null {
   const initializing = message.events?.find(
-    (e) => e.kind === 'status' && e.label === 'initializing' && e.detail,
-  ) as Extract<AgentEvent, { kind: 'status' }> | undefined;
+    (e) => e.kind === "status" && e.label === "initializing" && e.detail
+  ) as Extract<AgentEvent, { kind: "status" }> | undefined;
   const detail = initializing?.detail?.trim();
-  if (!detail || detail === 'default') return null;
+  if (!detail || detail === "default") return null;
   return detail;
 }
 
 function appendRoleModel(label: string, model: string | null): string {
-  if (!model || label.includes(' · ')) return label;
+  if (!model || label.includes(" · ")) return label;
   return `${label} · ${model}`;
+}
+
+interface AssistantFooterProps {
+  streaming: boolean;
+  startedAt: number | undefined;
+  endedAt: number | undefined;
+  usage: Extract<AgentEvent, { kind: "usage" }> | undefined;
+  hasUnfinishedTodos: boolean;
+  hasEmptyResponse: boolean;
+  feedbackControls?: ReactNode;
+  forceVisible?: boolean;
 }
 
 function AssistantFooter({
@@ -182,37 +342,253 @@ function AssistantFooter({
   endedAt,
   usage,
   hasUnfinishedTodos,
-}: {
-  streaming: boolean;
-  startedAt: number | undefined;
-  endedAt: number | undefined;
-  usage: Extract<AgentEvent, { kind: 'usage' }> | undefined;
-  hasUnfinishedTodos: boolean;
-}) {
+  hasEmptyResponse,
+  feedbackControls,
+  forceVisible = false,
+}: AssistantFooterProps) {
   const t = useT();
   const elapsed = useLiveElapsed(streaming, startedAt, endedAt);
-  if (!streaming && !elapsed && !usage && !hasUnfinishedTodos) return null;
+  if (
+    !forceVisible &&
+    !streaming &&
+    !elapsed &&
+    !usage &&
+    !hasUnfinishedTodos &&
+    !hasEmptyResponse
+  )
+    return null;
   return (
-    <div className="assistant-footer" data-unfinished={hasUnfinishedTodos ? 'true' : 'false'}>
-      <span className="dot" data-active={streaming ? 'true' : 'false'} />
+    <div
+      className="assistant-footer"
+      data-unfinished={hasUnfinishedTodos ? "true" : "false"}
+    >
+      <span className="dot" data-active={streaming ? "true" : "false"} />
       <span className="assistant-label">
         {streaming
-          ? t('assistant.workingLabel')
+          ? t("assistant.workingLabel")
+          : hasEmptyResponse
+          ? t("assistant.emptyResponseLabel")
           : hasUnfinishedTodos
-            ? t('assistant.unfinishedLabel')
-            : t('assistant.doneLabel')}
+          ? t("assistant.unfinishedLabel")
+          : t("assistant.doneLabel")}
       </span>
       <span className="assistant-stats">
         {elapsed}
         {usage?.outputTokens != null
-          ? ` · ${t('assistant.outTokens', { n: usage.outputTokens })}`
-          : ''}
-        {typeof usage?.costUsd === 'number'
+          ? ` · ${t("assistant.outTokens", { n: usage.outputTokens })}`
+          : ""}
+        {typeof usage?.costUsd === "number"
           ? ` · $${usage.costUsd.toFixed(4)}`
-          : ''}
+          : ""}
       </span>
+      {feedbackControls}
     </div>
   );
+}
+
+function AssistantFeedback({
+  feedback,
+  onFeedback,
+  footerProps,
+}: {
+  feedback: ChatMessage["feedback"];
+  onFeedback: (change: ChatMessageFeedbackChange) => void;
+  footerProps: AssistantFooterProps;
+}) {
+  const t = useT();
+  const [burstKey, setBurstKey] = useState(0);
+  const [reasonRating, setReasonRating] =
+    useState<ChatMessageFeedbackRating | null>(null);
+  const [draftReasonCodes, setDraftReasonCodes] = useState<
+    Set<ChatMessageFeedbackReasonCode>
+  >(() => new Set());
+  const [customReason, setCustomReason] = useState("");
+  const selected = feedback?.rating;
+  useEffect(() => {
+    if (selected) return;
+    setReasonRating(null);
+  }, [selected]);
+  const toggleFeedback = (rating: ChatMessageFeedbackRating) => {
+    const nextRating = selected === rating ? null : rating;
+    if (nextRating === "positive") setBurstKey((key) => key + 1);
+    setDraftReasonCodes(new Set());
+    setCustomReason("");
+    setReasonRating(nextRating);
+    onFeedback(nextRating ? { rating: nextRating } : null);
+  };
+  const toggleReasonCode = (code: ChatMessageFeedbackReasonCode) => {
+    const next = new Set(draftReasonCodes);
+    if (next.has(code)) {
+      next.delete(code);
+      if (code === "other") setCustomReason("");
+    } else {
+      next.add(code);
+    }
+    setDraftReasonCodes(next);
+  };
+  const submitReasons = () => {
+    if (!reasonRating) return;
+    const trimmedCustomReason = customReason.trim();
+    onFeedback({
+      rating: reasonRating,
+      reasonCodes: [...draftReasonCodes],
+      customReason:
+        draftReasonCodes.has("other") && trimmedCustomReason
+          ? trimmedCustomReason
+          : undefined,
+      reasonsSubmittedAt: Date.now(),
+    });
+    setReasonRating(null);
+  };
+  const reasonOptions = reasonRating
+    ? feedbackReasonOptions(reasonRating, t)
+    : [];
+  const reasonEmoji = reasonRating === "positive" ? "😊" : "😔";
+  const showOtherInput = draftReasonCodes.has("other");
+  const canSubmit =
+    draftReasonCodes.size > 0 || (showOtherInput && customReason.trim().length > 0);
+  const controls = (
+    <span
+      className="assistant-feedback"
+      role="group"
+      aria-label={t("assistant.feedbackPrompt")}
+    >
+      <button
+        type="button"
+        className="assistant-feedback-button"
+        data-selected={selected === "positive" ? "true" : "false"}
+        aria-pressed={selected === "positive"}
+        aria-label={t("assistant.feedbackPositive")}
+        title={t("assistant.feedbackPositive")}
+        onClick={() => toggleFeedback("positive")}
+      >
+        <Icon name="thumbs-up" size={13} />
+        {burstKey > 0 ? (
+          <span
+            key={burstKey}
+            className="assistant-feedback-burst"
+            aria-hidden="true"
+          >
+            <span />
+            <span />
+            <span />
+            <span />
+            <span />
+            <span />
+          </span>
+        ) : null}
+      </button>
+      <button
+        type="button"
+        className="assistant-feedback-button"
+        data-selected={selected === "negative" ? "true" : "false"}
+        aria-pressed={selected === "negative"}
+        aria-label={t("assistant.feedbackNegative")}
+        title={t("assistant.feedbackNegative")}
+        onClick={() => toggleFeedback("negative")}
+      >
+        <Icon name="thumbs-down" size={13} />
+      </button>
+    </span>
+  );
+  return (
+    <div className="assistant-feedback-wrap">
+      <AssistantFooter {...footerProps} feedbackControls={controls} />
+      {reasonRating ? (
+        <div className="assistant-feedback-reasons">
+          <div className="assistant-feedback-reason-title">
+            <span>{t("assistant.feedbackReasonTitle")}</span>
+            <span className="assistant-feedback-reason-emoji" aria-hidden="true">
+              {reasonEmoji}
+            </span>
+          </div>
+          <div className="assistant-feedback-reason-options">
+            {reasonOptions.map((option) => (
+              <label
+                key={option.code}
+                className="assistant-feedback-reason-option"
+                data-selected={draftReasonCodes.has(option.code) ? "true" : "false"}
+              >
+                <input
+                  type="checkbox"
+                  checked={draftReasonCodes.has(option.code)}
+                  onChange={() => toggleReasonCode(option.code)}
+                />
+                <span>{option.label}</span>
+              </label>
+            ))}
+          </div>
+          {showOtherInput ? (
+            <textarea
+              className="assistant-feedback-custom"
+              value={customReason}
+              placeholder={t("assistant.feedbackReasonPlaceholder")}
+              rows={2}
+              onChange={(event) => setCustomReason(event.target.value)}
+            />
+          ) : null}
+          <button
+            type="button"
+            className="assistant-feedback-submit"
+            disabled={!canSubmit}
+            onClick={submitReasons}
+          >
+            {t("assistant.feedbackReasonSubmit")}
+          </button>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function feedbackReasonOptions(
+  rating: ChatMessageFeedbackRating,
+  t: TranslateFn,
+): Array<{ code: ChatMessageFeedbackReasonCode; label: string }> {
+  const codes: ChatMessageFeedbackReasonCode[] =
+    rating === "positive"
+      ? [
+          "matched_request",
+          "strong_visual",
+          "useful_structure",
+          "easy_to_continue",
+          "other",
+        ]
+      : [
+          "missed_request",
+          "weak_visual",
+          "incomplete_output",
+          "hard_to_use",
+          "other",
+        ];
+  return codes.map((code) => ({ code, label: feedbackReasonLabel(code, t) }));
+}
+
+function feedbackReasonLabel(
+  code: ChatMessageFeedbackReasonCode,
+  t: TranslateFn,
+): string {
+  switch (code) {
+    case "matched_request":
+      return t("assistant.feedbackReasonPositiveMatched");
+    case "strong_visual":
+      return t("assistant.feedbackReasonPositiveVisual");
+    case "useful_structure":
+      return t("assistant.feedbackReasonPositiveUseful");
+    case "easy_to_continue":
+      return t("assistant.feedbackReasonPositiveEasy");
+    case "missed_request":
+      return t("assistant.feedbackReasonNegativeMissed");
+    case "weak_visual":
+      return t("assistant.feedbackReasonNegativeVisual");
+    case "incomplete_output":
+      return t("assistant.feedbackReasonNegativeIncomplete");
+    case "hard_to_use":
+      return t("assistant.feedbackReasonNegativeHard");
+    case "other":
+      return t("assistant.feedbackReasonOther");
+  }
+  return code;
 }
 
 function UnfinishedTodosPanel({
@@ -231,24 +607,30 @@ function UnfinishedTodosPanel({
     <div className="unfinished-todos">
       <div className="unfinished-todos-head">
         <span className="unfinished-todos-title">
-          {t('assistant.unfinishedSummary', { n: todos.length })}
+          {t("assistant.unfinishedSummary", { n: todos.length })}
         </span>
         {canContinue ? (
-          <button type="button" className="unfinished-todos-continue" onClick={onContinue}>
-            {t('assistant.continueRemaining')}
+          <button
+            type="button"
+            className="unfinished-todos-continue"
+            onClick={onContinue}
+          >
+            {t("assistant.continueRemaining")}
           </button>
         ) : null}
       </div>
       <ul className="unfinished-todos-list">
         {visible.map((todo, i) => (
           <li key={`${todo.status}-${todo.content}-${i}`}>
-            {todo.status === 'in_progress' && todo.activeForm ? todo.activeForm : todo.content}
+            {todo.status === "in_progress" && todo.activeForm
+              ? todo.activeForm
+              : todo.content}
           </li>
         ))}
       </ul>
       {hiddenCount > 0 ? (
         <div className="unfinished-todos-more">
-          {t('assistant.unfinishedMore', { n: hiddenCount })}
+          {t("assistant.unfinishedMore", { n: hiddenCount })}
         </div>
       ) : null}
     </div>
@@ -267,14 +649,16 @@ function ProducedFiles({
   const t = useT();
   return (
     <div className="produced-files">
-      <div className="produced-files-label">{t('assistant.producedFiles')}</div>
+      <div className="produced-files-label">{t("assistant.producedFiles")}</div>
       <div className="produced-files-list">
         {files.map((f) => (
           <div key={f.name} className="produced-file">
             <span className="produced-file-icon" aria-hidden>
               <Icon name={kindIconName(f.kind)} size={14} />
             </span>
-            <span className="produced-file-name" title={f.name}>{f.name}</span>
+            <span className="produced-file-name" title={f.name}>
+              {f.name}
+            </span>
             <span className="produced-file-size">{humanBytes(f.size)}</span>
             <div className="produced-file-actions">
               {onRequestOpenFile ? (
@@ -283,7 +667,7 @@ function ProducedFiles({
                   className="ghost"
                   onClick={() => onRequestOpenFile(f.name)}
                 >
-                  {t('assistant.openFile')}
+                  {t("assistant.openFile")}
                 </button>
               ) : null}
               <a
@@ -291,7 +675,7 @@ function ProducedFiles({
                 href={projectFileUrl(projectId, f.name)}
                 download={f.name}
               >
-                {t('assistant.downloadFile')}
+                {t("assistant.downloadFile")}
               </a>
             </div>
           </div>
@@ -302,13 +686,13 @@ function ProducedFiles({
 }
 
 function kindIconName(
-  kind: ProjectFile['kind'],
-): 'file-code' | 'image' | 'pencil' | 'file' {
-  if (kind === 'html') return 'file-code';
-  if (kind === 'image') return 'image';
-  if (kind === 'sketch') return 'pencil';
-  if (kind === 'code') return 'file-code';
-  return 'file';
+  kind: ProjectFile["kind"]
+): "file-code" | "image" | "pencil" | "file" {
+  if (kind === "html") return "file-code";
+  if (kind === "image") return "image";
+  if (kind === "sketch") return "pencil";
+  if (kind === "code") return "file-code";
+  return "file";
 }
 
 function humanBytes(n: number): string {
@@ -336,11 +720,13 @@ function WaitingPill({
     const id = window.setInterval(() => setNow(Date.now()), 1000);
     return () => window.clearInterval(id);
   }, []);
-  const elapsedSec = startedAt ? Math.max(0, Math.round((now - startedAt) / 1000)) : 0;
+  const elapsedSec = startedAt
+    ? Math.max(0, Math.round((now - startedAt) / 1000))
+    : 0;
   const slow = elapsedSec >= 12;
   const label = latestStatus?.label
     ? humanizeStatus(latestStatus.label, t)
-    : t('assistant.waitingFirstOutput');
+    : t("assistant.waitingFirstOutput");
   return (
     <div className="op-waiting">
       <span className="op-waiting-dot" aria-hidden />
@@ -349,27 +735,27 @@ function WaitingPill({
         <code className="op-waiting-detail">{latestStatus.detail}</code>
       ) : null}
       {slow ? (
-        <span className="op-waiting-hint">{t('assistant.slowHint')}</span>
+        <span className="op-waiting-hint">{t("assistant.slowHint")}</span>
       ) : null}
     </div>
   );
 }
 
 function humanizeStatus(label: string, t: (k: keyof Dict) => string): string {
-  if (label === 'initializing') return t('assistant.statusBootingAgent');
-  if (label === 'starting') return t('assistant.statusStarting');
-  if (label === 'requesting') return t('assistant.statusRequesting');
-  if (label === 'thinking') return t('assistant.statusThinking');
-  if (label === 'streaming') return t('assistant.statusStreaming');
+  if (label === "initializing") return t("assistant.statusBootingAgent");
+  if (label === "starting") return t("assistant.statusStarting");
+  if (label === "requesting") return t("assistant.statusRequesting");
+  if (label === "thinking") return t("assistant.statusThinking");
+  if (label === "streaming") return t("assistant.statusStreaming");
   return label.charAt(0).toUpperCase() + label.slice(1);
 }
 
 function latestStatusLabel(
-  events: AgentEvent[],
+  events: AgentEvent[]
 ): { label: string; detail?: string | undefined } | undefined {
   for (let i = events.length - 1; i >= 0; i--) {
     const ev = events[i]!;
-    if (ev.kind === 'status') return { label: ev.label, detail: ev.detail };
+    if (ev.kind === "status") return { label: ev.label, detail: ev.detail };
   }
   return undefined;
 }
@@ -393,26 +779,35 @@ function ProseBlock({
   const segments = useMemo(() => splitOnQuestionForms(cleaned), [cleaned]);
   // Each text segment is further split on `<system-reminder>` blocks so
   // those render as their own collapsible chip instead of raw markup.
-  const renderable = segments.flatMap((seg, idx): Array<
-    | { key: string; kind: 'text'; text: string }
-    | { key: string; kind: 'reminder'; text: string }
-    | { key: string; kind: 'form'; form: QuestionForm }
-  > => {
-    if (seg.kind === 'form') {
-      return [{ key: `f-${idx}`, kind: 'form', form: seg.form }];
+  const renderable = segments.flatMap(
+    (
+      seg,
+      idx
+    ): Array<
+      | { key: string; kind: "text"; text: string }
+      | { key: string; kind: "reminder"; text: string }
+      | { key: string; kind: "form"; form: QuestionForm }
+    > => {
+      if (seg.kind === "form") {
+        return [{ key: `f-${idx}`, kind: "form", form: seg.form }];
+      }
+      if (seg.text.trim().length === 0) return [];
+      const sub = splitSystemReminders(seg.text);
+      return sub.map((s, j) => ({
+        key: `t-${idx}-${j}`,
+        kind: s.kind,
+        text: s.text,
+      }));
     }
-    if (seg.text.trim().length === 0) return [];
-    const sub = splitSystemReminders(seg.text);
-    return sub.map((s, j) => ({ key: `t-${idx}-${j}`, kind: s.kind, text: s.text }));
-  });
+  );
   if (renderable.length === 0) return null;
   return (
     <div className="prose-block">
       {renderable.map((seg) => {
-        if (seg.kind === 'reminder') {
+        if (seg.kind === "reminder") {
           return <SystemReminderBlock key={seg.key} text={seg.text} />;
         }
-        if (seg.kind === 'text') {
+        if (seg.kind === "text") {
           return <Fragment key={seg.key}>{renderMarkdown(seg.text)}</Fragment>;
         }
         return (
@@ -454,7 +849,10 @@ function FormBlock({
   }, [form, nextUserContent]);
   const wasSubmittedLocally = locallySubmitted.has(form.id);
   const interactive =
-    isLastAssistant && !streaming && !submittedFromHistory && !wasSubmittedLocally;
+    isLastAssistant &&
+    !streaming &&
+    !submittedFromHistory &&
+    !wasSubmittedLocally;
   return (
     <QuestionFormView
       form={form}
@@ -469,7 +867,7 @@ function SystemReminderBlock({ text }: { text: string }) {
   const t = useT();
   const [open, setOpen] = useState(false);
   const trimmed = text.trim();
-  const preview = trimmed.split('\n')[0]?.slice(0, 120) ?? '';
+  const preview = trimmed.split("\n")[0]?.slice(0, 120) ?? "";
   return (
     <div className="system-reminder-block">
       <button
@@ -480,13 +878,15 @@ function SystemReminderBlock({ text }: { text: string }) {
         <span className="system-reminder-icon" aria-hidden>
           <Icon name="settings" size={12} />
         </span>
-        <span className="system-reminder-label">{t('assistant.systemReminder')}</span>
+        <span className="system-reminder-label">
+          {t("assistant.systemReminder")}
+        </span>
         <span className="system-reminder-preview">
-          {open ? '' : preview}
-          {!open && trimmed.length > preview.length ? '…' : ''}
+          {open ? "" : preview}
+          {!open && trimmed.length > preview.length ? "…" : ""}
         </span>
         <span className="system-reminder-chev">
-          <Icon name={open ? 'chevron-down' : 'chevron-right'} size={11} />
+          <Icon name={open ? "chevron-down" : "chevron-right"} size={11} />
         </span>
       </button>
       {open ? <pre className="system-reminder-body">{trimmed}</pre> : null}
@@ -504,10 +904,13 @@ function ThinkingBlock({ text }: { text: string }) {
         <span className="thinking-icon" aria-hidden>
           <Icon name="sparkles" size={12} />
         </span>
-        <span className="thinking-label">{t('assistant.thinking')}</span>
-        <span className="thinking-preview">{open ? '' : preview}{!open && text.length > 140 ? '…' : ''}</span>
+        <span className="thinking-label">{t("assistant.thinking")}</span>
+        <span className="thinking-preview">
+          {open ? "" : preview}
+          {!open && text.length > 140 ? "…" : ""}
+        </span>
         <span className="thinking-chev">
-          <Icon name={open ? 'chevron-down' : 'chevron-right'} size={11} />
+          <Icon name={open ? "chevron-down" : "chevron-right"} size={11} />
         </span>
       </button>
       {open ? <pre className="thinking-body">{text}</pre> : null}
@@ -515,7 +918,13 @@ function ThinkingBlock({ text }: { text: string }) {
   );
 }
 
-function StatusPill({ label, detail }: { label: string; detail?: string | undefined }) {
+function StatusPill({
+  label,
+  detail,
+}: {
+  label: string;
+  detail?: string | undefined;
+}) {
   return (
     <div className="status-pill">
       <span className="status-label">{label}</span>
@@ -525,18 +934,20 @@ function StatusPill({ label, detail }: { label: string; detail?: string | undefi
 }
 
 interface ToolItem {
-  use: Extract<AgentEvent, { kind: 'tool_use' }>;
-  result?: Extract<AgentEvent, { kind: 'tool_result' }>;
+  use: Extract<AgentEvent, { kind: "tool_use" }>;
+  result?: Extract<AgentEvent, { kind: "tool_result" }>;
 }
 
 function ToolGroupCard({
   items,
   runStreaming,
+  runSucceeded,
   projectFileNames,
   onRequestOpenFile,
 }: {
   items: ToolItem[];
   runStreaming: boolean;
+  runSucceeded: boolean;
   projectFileNames?: Set<string>;
   onRequestOpenFile?: (name: string) => void;
 }) {
@@ -551,26 +962,31 @@ function ToolGroupCard({
         use={items[0]!.use}
         result={items[0]!.result}
         runStreaming={runStreaming}
+        runSucceeded={runSucceeded}
         projectFileNames={projectFileNames}
         onRequestOpenFile={onRequestOpenFile}
       />
     );
   }
 
-  const summary = summarizeGroup(items, t);
-  const running = items.some((it) => !it.result);
+  const summary = summarizeGroup(items, t, runStreaming, runSucceeded);
+  const running = runStreaming && items.some((it) => !it.result);
   return (
     <div className="action-card">
       <button
         type="button"
-        className={`action-card-toggle ${running ? 'running' : ''}`}
+        className={`action-card-toggle ${running ? "running" : ""}`}
         onClick={() => setOpen((o) => !o)}
         aria-expanded={open}
       >
-        <span className="ico" aria-hidden>{summary.icon}</span>
-        <span className="summary"><strong>{summary.label}</strong></span>
+        <span className="ico" aria-hidden>
+          {summary.icon}
+        </span>
+        <span className="summary">
+          <strong>{summary.label}</strong>
+        </span>
         <span className="chev" aria-hidden>
-          <Icon name={open ? 'chevron-down' : 'chevron-right'} size={11} />
+          <Icon name={open ? "chevron-down" : "chevron-right"} size={11} />
         </span>
       </button>
       {open ? (
@@ -581,6 +997,7 @@ function ToolGroupCard({
               use={it.use}
               result={it.result}
               runStreaming={runStreaming}
+              runSucceeded={runSucceeded}
               projectFileNames={projectFileNames}
               onRequestOpenFile={onRequestOpenFile}
             />
@@ -594,12 +1011,16 @@ function ToolGroupCard({
 function summarizeGroup(
   items: ToolItem[],
   t: (k: keyof Dict, vars?: Record<string, string | number>) => string,
+  runStreaming: boolean,
+  runSucceeded: boolean
 ): { label: string; icon: string } {
   // All items share a tool family because the grouper only merges by name.
-  const name = items[0]?.use.name ?? '';
+  const name = items[0]?.use.name ?? "";
   const family = toolFamily(name);
   const icon = familyIcon(family);
-  const verbs = items.map((it) => verbForState(it, t));
+  const verbs = items.map((it) =>
+    verbForState(it, t, runStreaming, runSucceeded)
+  );
   // Roll the verbs into a comma-list with deduplicated last-state. So three
   // edits whose results are all 'Done' render as "Editing ×3, Done"; mixed
   // states render as "Editing, Reading, Done".
@@ -609,79 +1030,79 @@ function summarizeGroup(
 }
 
 function toolFamily(name: string): string {
-  if (name === 'Edit' || name === 'str_replace_edit') return 'edit';
-  if (name === 'Write' || name === 'create_file') return 'write';
-  if (name === 'Read' || name === 'read_file') return 'read';
-  if (name === 'Glob' || name === 'list_files') return 'glob';
-  if (name === 'Grep') return 'grep';
-  if (name === 'Bash') return 'bash';
-  if (name === 'TodoWrite') return 'todo';
-  if (name === 'WebFetch' || name === 'web_fetch') return 'fetch';
-  if (name === 'WebSearch' || name === 'web_search') return 'search';
+  if (name === "Edit" || name === "str_replace_edit") return "edit";
+  if (name === "Write" || name === "write" || name === "create_file") return "write";
+  if (name === "Read" || name === "read_file") return "read";
+  if (name === "Glob" || name === "list_files") return "glob";
+  if (name === "Grep") return "grep";
+  if (name === "Bash") return "bash";
+  if (name === "TodoWrite") return "todo";
+  if (name === "WebFetch" || name === "web_fetch") return "fetch";
+  if (name === "WebSearch" || name === "web_search") return "search";
   return name.toLowerCase();
 }
 
 function familyIcon(family: string): string {
-  if (family === 'edit') return '✎';
-  if (family === 'write') return '+';
-  if (family === 'read') return '↗';
-  if (family === 'glob' || family === 'grep' || family === 'search') return '⌕';
-  if (family === 'bash') return '$';
-  if (family === 'todo') return '☐';
-  if (family === 'fetch') return '↬';
-  return '·';
+  if (family === "edit") return "✎";
+  if (family === "write") return "+";
+  if (family === "read") return "↗";
+  if (family === "glob" || family === "grep" || family === "search") return "⌕";
+  if (family === "bash") return "$";
+  if (family === "todo") return "☐";
+  if (family === "fetch") return "↬";
+  return "·";
 }
 
 function countLabel(
   family: string,
   n: number,
-  t: (k: keyof Dict) => string,
+  t: (k: keyof Dict) => string
 ): string {
   const verb =
-    family === 'edit'
-      ? t('assistant.verbEditing')
-      : family === 'write'
-        ? t('assistant.verbWriting')
-        : family === 'read'
-          ? t('assistant.verbReading')
-          : family === 'glob' || family === 'grep' || family === 'search'
-            ? t('assistant.verbSearching')
-            : family === 'bash'
-              ? t('assistant.verbRunning')
-              : family === 'todo'
-                ? t('assistant.verbTodos')
-                : family === 'fetch'
-                  ? t('assistant.verbFetching')
-                  : t('assistant.verbCalling');
+    family === "edit"
+      ? t("assistant.verbEditing")
+      : family === "write"
+      ? t("assistant.verbWriting")
+      : family === "read"
+      ? t("assistant.verbReading")
+      : family === "glob" || family === "grep" || family === "search"
+      ? t("assistant.verbSearching")
+      : family === "bash"
+      ? t("assistant.verbRunning")
+      : family === "todo"
+      ? t("assistant.verbTodos")
+      : family === "fetch"
+      ? t("assistant.verbFetching")
+      : t("assistant.verbCalling");
   return n > 1 ? `${verb} ×${n}` : verb;
 }
 
 function verbForState(
   it: ToolItem,
   t: (k: keyof Dict) => string,
+  runStreaming = false,
+  runSucceeded = false
 ): string {
-  if (!it.result) return t('assistant.verbRunning');
-  if (it.result.isError) return t('tool.error');
-  return t('tool.done');
+  if (!it.result && runStreaming) return t("assistant.verbRunning");
+  if (!it.result && !runSucceeded) return t("tool.error");
+  if (it.result?.isError) return t("tool.error");
+  return t("tool.done");
 }
 
-function lastStateLabel(
-  verbs: string[],
-  t: (k: keyof Dict) => string,
-): string {
+function lastStateLabel(verbs: string[], t: (k: keyof Dict) => string): string {
   const set = new Set(verbs);
-  if (set.size === 1) return verbs[verbs.length - 1] ?? '';
+  if (set.size === 1) return verbs[verbs.length - 1] ?? "";
   // Mixed states: surface error first, else running, else any.
-  if (set.has(t('tool.error'))) return t('tool.error');
-  if (set.has(t('assistant.verbRunning'))) return t('assistant.verbRunning');
-  return verbs[verbs.length - 1] ?? '';
+  if (set.has(t("tool.error"))) return t("tool.error");
+  if (set.has(t("assistant.verbRunning"))) return t("assistant.verbRunning");
+  return verbs[verbs.length - 1] ?? "";
 }
 
 type Block =
-  | { kind: 'text'; text: string }
-  | { kind: 'thinking'; text: string }
-  | { kind: 'tool-group'; items: ToolItem[] }
-  | { kind: 'status'; label: string; detail?: string | undefined };
+  | { kind: "text"; text: string }
+  | { kind: "thinking"; text: string }
+  | { kind: "tool-group"; items: ToolItem[] }
+  | { kind: "status"; label: string; detail?: string | undefined };
 
 /**
  * Walk the event stream and build the rendering layout list. We additionally
@@ -691,59 +1112,70 @@ type Block =
  */
 function buildBlocks(events: AgentEvent[]): Block[] {
   const out: Block[] = [];
-  const resultByToolId = new Map<string, Extract<AgentEvent, { kind: 'tool_result' }>>();
+  const resultByToolId = new Map<
+    string,
+    Extract<AgentEvent, { kind: "tool_result" }>
+  >();
   for (const ev of events) {
-    if (ev.kind === 'tool_result') resultByToolId.set(ev.toolUseId, ev);
+    if (ev.kind === "tool_result") resultByToolId.set(ev.toolUseId, ev);
   }
   for (const ev of events) {
-    if (ev.kind === 'text') {
+    if (ev.kind === "text") {
       const last = out[out.length - 1];
-      if (last && last.kind === 'text') last.text += ev.text;
-      else out.push({ kind: 'text', text: ev.text });
+      if (last && last.kind === "text") last.text += ev.text;
+      else out.push({ kind: "text", text: ev.text });
       continue;
     }
-    if (ev.kind === 'thinking') {
+    if (ev.kind === "thinking") {
       const last = out[out.length - 1];
-      if (last && last.kind === 'thinking') last.text += ev.text;
-      else out.push({ kind: 'thinking', text: ev.text });
+      if (last && last.kind === "thinking") last.text += ev.text;
+      else out.push({ kind: "thinking", text: ev.text });
       continue;
     }
-    if (ev.kind === 'tool_use') {
+    if (ev.kind === "tool_use") {
       const result = resultByToolId.get(ev.id);
       const item: ToolItem = result ? { use: ev, result } : { use: ev };
       const last = out[out.length - 1];
       const fam = toolFamily(ev.name);
       if (
         last &&
-        last.kind === 'tool-group' &&
+        last.kind === "tool-group" &&
         toolFamily(last.items[last.items.length - 1]!.use.name) === fam
       ) {
         last.items.push(item);
       } else {
-        out.push({ kind: 'tool-group', items: [item] });
+        out.push({ kind: "tool-group", items: [item] });
       }
       continue;
     }
-    if (ev.kind === 'tool_result') continue;
-    if (ev.kind === 'status') {
-      if (ev.label === 'streaming' || ev.label === 'starting' || ev.label === 'requesting' || ev.label === 'thinking') continue;
+    if (ev.kind === "tool_result") continue;
+    if (ev.kind === "status") {
+      if (
+        ev.label === "streaming" ||
+        ev.label === "starting" ||
+        ev.label === "requesting" ||
+        ev.label === "thinking" ||
+        ev.label === "empty_response"
+      )
+        continue;
       const last = out[out.length - 1];
-      if (last && last.kind === 'status' && last.label === ev.label) continue;
-      out.push({ kind: 'status', label: ev.label, detail: ev.detail });
+      if (last && last.kind === "status" && last.label === ev.label) {
+        // Update detail to the latest value rather than skip. When an agent
+        // emits multiple status events with the same label (notably
+        // `label: 'model'` — fired once after `session/new` with the agent's
+        // initial default, then again after the explicit model-selection
+        // call completes), the badge UI must reflect the most recent detail,
+        // not the first one. Without this update the post-selection model
+        // (e.g. `claude-opus-4-7-high`) is silently replaced in the badge
+        // by the stale initial default (`swe-1-6-fast`).
+        last.detail = ev.detail;
+        continue;
+      }
+      out.push({ kind: "status", label: ev.label, detail: ev.detail });
       continue;
     }
   }
   return out;
-}
-
-function stripArtifact(content: string): string {
-  const open = content.indexOf('<artifact');
-  if (open === -1) return content;
-  const closeTag = content.indexOf('>', open);
-  const end = content.indexOf('</artifact>', closeTag);
-  return (
-    content.slice(0, open) + content.slice(end === -1 ? content.length : end + 11)
-  ).trim();
 }
 
 // Split prose into alternating plain-text and `<system-reminder>` segments.
@@ -752,7 +1184,7 @@ function stripArtifact(content: string): string {
 // echoes those tags into its response. Rendering the raw markup as prose
 // looks broken — surface them as their own collapsible block, and strip stray
 // orphan open/close tags from the surrounding text.
-type ProseSegment = { kind: 'text' | 'reminder'; text: string };
+type ProseSegment = { kind: "text" | "reminder"; text: string };
 
 function splitSystemReminders(input: string): ProseSegment[] {
   const re = /<system-reminder>([\s\S]*?)<\/system-reminder>/g;
@@ -761,29 +1193,29 @@ function splitSystemReminders(input: string): ProseSegment[] {
   let m: RegExpExecArray | null;
   while ((m = re.exec(input))) {
     if (m.index > lastIndex) {
-      out.push({ kind: 'text', text: input.slice(lastIndex, m.index) });
+      out.push({ kind: "text", text: input.slice(lastIndex, m.index) });
     }
-    out.push({ kind: 'reminder', text: m[1] ?? '' });
+    out.push({ kind: "reminder", text: m[1] ?? "" });
     lastIndex = re.lastIndex;
   }
   if (lastIndex < input.length) {
-    out.push({ kind: 'text', text: input.slice(lastIndex) });
+    out.push({ kind: "text", text: input.slice(lastIndex) });
   }
   // Drop any orphan tags that survived (open without close, or vice versa)
   // and discard text segments that became empty after stripping.
   return out
     .map((seg) =>
-      seg.kind === 'text'
-        ? { ...seg, text: seg.text.replace(/<\/?system-reminder>/g, '') }
-        : seg,
+      seg.kind === "text"
+        ? { ...seg, text: seg.text.replace(/<\/?system-reminder>/g, "") }
+        : seg
     )
-    .filter((seg) => seg.kind === 'reminder' || seg.text.trim().length > 0);
+    .filter((seg) => seg.kind === "reminder" || seg.text.trim().length > 0);
 }
 
 function useLiveElapsed(
   streaming: boolean,
   startedAt: number | undefined,
-  endedAt: number | undefined,
+  endedAt: number | undefined
 ): string {
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
@@ -791,12 +1223,12 @@ function useLiveElapsed(
     const id = window.setInterval(() => setNow(Date.now()), 200);
     return () => window.clearInterval(id);
   }, [streaming]);
-  if (!startedAt) return '';
-  const end = streaming ? now : (endedAt ?? now);
+  if (!startedAt) return "";
+  const end = streaming ? now : endedAt ?? now;
   const ms = Math.max(0, end - startedAt);
   const s = ms / 1000;
   if (s < 60) return `${s.toFixed(s < 10 ? 1 : 0)}s`;
   const m = Math.floor(s / 60);
   const rem = Math.floor(s - m * 60);
-  return `${m}m ${rem.toString().padStart(2, '0')}s`;
+  return `${m}m ${rem.toString().padStart(2, "0")}s`;
 }

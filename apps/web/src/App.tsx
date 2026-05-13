@@ -1,6 +1,14 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useAnalytics } from './analytics/provider';
+import { trackAppLaunch, trackProjectCreateResult } from './analytics/events';
+import { detectClientType, detectLaunchSource } from './analytics/identity';
+import {
+  projectKindToTracking,
+  fidelityToTracking,
+} from '@open-design/contracts/analytics';
 import { EntryView } from './components/EntryView';
 import type { CreateInput } from './components/NewProjectPanel';
+import { MemoryToast } from './components/MemoryToast';
 import { PetOverlay } from './components/pet/PetOverlay';
 import { migrateCustomPetAtlas } from './components/pet/pets';
 import { ProjectView } from './components/ProjectView';
@@ -8,11 +16,13 @@ import {
   SettingsDialog,
   type SettingsSection,
 } from './components/SettingsDialog';
+import { PrivacyConsentModal } from './components/PrivacyConsentModal';
 import {
   daemonIsLive,
   fetchAppVersionInfo,
   fetchAgents,
   fetchDesignSystems,
+  fetchDesignTemplates,
   fetchPromptTemplates,
   fetchSkills,
 } from './providers/registry';
@@ -20,16 +30,20 @@ import { navigate, useRoute } from './router';
 import {
   fetchDaemonConfig,
   DEFAULT_PET,
+  fetchMediaProvidersFromDaemon,
   hasAnyConfiguredProvider,
   fetchComposioConfigFromDaemon,
   loadConfig,
   mergeDaemonConfig,
+  mergeDaemonMediaProviders,
   saveConfig,
+  shouldSyncLocalMediaProvidersToDaemon,
   syncComposioConfigToDaemon,
   syncConfigToDaemon,
   syncMediaProvidersToDaemon,
 } from './state/config';
 import { applyAppearanceToDocument } from './state/appearance';
+import { isMacPlatform } from './utils/platform';
 import {
   createProject,
   deleteProject as deleteProjectApi,
@@ -37,8 +51,10 @@ import {
   importFolderProject,
   listProjects,
   listTemplates,
+  deleteTemplate,
   patchProject,
 } from './state/projects';
+import { useI18n } from './i18n';
 import { liveArtifactTabId } from './types';
 import type {
   AgentInfo,
@@ -98,6 +114,26 @@ export function buildPersistedConfig(next: AppConfig, current: AppConfig): AppCo
   };
 }
 
+/**
+ * True when `next` and `last` produce an identical persisted shape —
+ * i.e. the only diffs between them are fields that buildPersistedConfig
+ * intentionally strips before disk/daemon writes (the Composio API key
+ * draft today; any future save-on-explicit-confirm secrets later).
+ *
+ * The autosave loop in Settings uses this to skip the "All changes
+ * saved" indicator transition when the user has only typed an unsaved
+ * secret. Without it, autosave completes a no-op write and flashes
+ * "Saved" — misleading users into trusting that a sensitive key has
+ * been persisted when in fact only the section-local "Save key"
+ * gesture commits it.
+ */
+export function isAutosaveDraftOnlyChange(next: AppConfig, last: AppConfig): boolean {
+  return (
+    JSON.stringify(buildPersistedConfig(next, next))
+    === JSON.stringify(buildPersistedConfig(last, last))
+  );
+}
+
 export function resolveSettingsCloseConfig(
   rendered: AppConfig,
   latestPersisted: AppConfig,
@@ -107,6 +143,7 @@ export function resolveSettingsCloseConfig(
 }
 
 export function App() {
+  const { t } = useI18n();
   const [config, setConfig] = useState<AppConfig>(() => loadConfig());
   const configRef = useRef(config);
   configRef.current = config;
@@ -117,7 +154,13 @@ export function App() {
   const [settingsInitialSection, setSettingsInitialSection] = useState<SettingsSection>('execution');
   const [daemonLive, setDaemonLive] = useState(false);
   const [agents, setAgents] = useState<AgentInfo[]>([]);
+  // Functional skills (capabilities the agent invokes mid-task) — stays
+  // small and lives under the Settings → Skills surface.
   const [skills, setSkills] = useState<SkillSummary[]>([]);
+  // Design templates (rendering catalogue: decks, prototypes, image/video/
+  // audio templates) — sourced from /api/design-templates and shown in the
+  // EntryView Templates tab. See specs/current/skills-and-design-templates.md.
+  const [designTemplates, setDesignTemplates] = useState<SkillSummary[]>([]);
   const [designSystems, setDesignSystems] = useState<DesignSystemSummary[]>([]);
   const [projects, setProjects] = useState<Project[]>([]);
   const [templates, setTemplates] = useState<ProjectTemplate[]>([]);
@@ -127,10 +170,28 @@ export function App() {
   const [appVersionInfo, setAppVersionInfo] = useState<AppVersionInfo | null>(
     null,
   );
-  // Goes false once the bootstrap effect has finished its initial round of
-  // fetches. The entry view uses this to show shimmer / skeleton states
-  // instead of an "empty" page that flickers before data lands.
-  const [bootstrapping, setBootstrapping] = useState(true);
+  const [daemonMediaProviders, setDaemonMediaProviders] = useState<
+    AppConfig['mediaProviders'] | null
+  >(null);
+  const [daemonMediaProvidersFetchState, setDaemonMediaProvidersFetchState] = useState<
+    'idle' | 'ok' | 'error'
+  >('idle');
+  const [mediaProvidersNotice, setMediaProvidersNotice] = useState<string | null>(null);
+  // Per-resource loading flags. Each goes false the moment its own fetch
+  // resolves so each entry-view tab can render as its data lands instead of
+  // every tab waiting on the slowest endpoint (typically `/api/agents`,
+  // which probes CLI versions and can take seconds on cold start). The entry
+  // view picks the right flag for whichever tab the user is currently on.
+  const [agentsLoading, setAgentsLoading] = useState(true);
+  const [skillsLoading, setSkillsLoading] = useState(true);
+  const [dsLoading, setDsLoading] = useState(true);
+  const [projectsLoading, setProjectsLoading] = useState(true);
+  const [promptTemplatesLoading, setPromptTemplatesLoading] = useState(true);
+  // Goes true once the daemon-persisted config (agentId/designSystemId/etc.)
+  // has merged into local state. Auto-selection effects below wait on this
+  // so they don't race ahead of the daemon-stored choice and overwrite it
+  // with a freshly picked first-available agent.
+  const [daemonConfigLoaded, setDaemonConfigLoaded] = useState(false);
   // Narrower flag dedicated to the Composio API key hydration. The key is
   // persisted by the daemon (and only reflected back via apiKeyConfigured
   // + apiKeyTail), so after a dev-server restart there is a window where
@@ -141,6 +202,43 @@ export function App() {
   // can't overwrite the saved state with `''` before hydration lands.
   const [composioConfigLoading, setComposioConfigLoading] = useState(true);
   const route = useRoute();
+  const analytics = useAnalytics();
+
+  // app_launch — fired exactly once per page load. Mounting in App, not the
+  // RootLayout, so we capture after the first React tick and the analytics
+  // provider has had a chance to wire its identity. Gated on
+  // `config.telemetry?.metrics` so a freshly-opted-in user gets the event
+  // on their next reload, and a declined user fires nothing.
+  const appLaunchFiredRef = useRef(false);
+  useEffect(() => {
+    if (appLaunchFiredRef.current) return;
+    if (config.telemetry?.metrics !== true) return;
+    appLaunchFiredRef.current = true;
+    trackAppLaunch(analytics.track, {
+      page: 'app',
+      launch_source: detectLaunchSource(),
+      platform: detectClientType(),
+    });
+  }, [analytics.track, config.telemetry?.metrics]);
+
+  // Propagate the Privacy toggle through to PostHog without a reload —
+  // posthog-js's opt_out_capturing flips a localStorage flag that makes
+  // every subsequent capture() a no-op. When the user opts back in we
+  // call opt_in_capturing to resume.
+  useEffect(() => {
+    analytics.setConsent(config.telemetry?.metrics === true);
+  }, [analytics.setConsent, config.telemetry?.metrics]);
+
+  // Sync PostHog's distinct_id with the anonymous installationId, both on
+  // first opt-in (when the daemon stamps a fresh id) and on Delete-my-data
+  // rotation (when PrivacySection.tsx generates a new one). posthog-js
+  // caches the previous id in localStorage; identify() alone would stitch
+  // the two ids together, so applyIdentity() does reset() first to
+  // guarantee the new session is fully decoupled from the deleted one.
+  useEffect(() => {
+    if (config.telemetry?.metrics !== true) return;
+    analytics.setIdentity(config.installationId ?? null);
+  }, [analytics.setIdentity, config.installationId, config.telemetry?.metrics]);
 
   // Sync theme preference to the <html> element so CSS variables pick it up.
   // useLayoutEffect (vs useEffect) fires before the browser paints, so a
@@ -160,6 +258,8 @@ export function App() {
   // {active:false} if this hasn't run.
   const activeProjectId = route.kind === 'project' ? route.projectId : null;
   const activeFileName = route.kind === 'project' ? route.fileName : null;
+  const showPrivacyConsent =
+    daemonConfigLoaded && config.privacyDecisionAt == null && !settingsOpen;
   useEffect(() => {
     const body = activeProjectId
       ? { projectId: activeProjectId, fileName: activeFileName }
@@ -173,99 +273,204 @@ export function App() {
     });
   }, [activeProjectId, activeFileName]);
 
-  // Bootstrap — detect daemon, load pickers, seed sensible defaults.
+  // Bootstrap — detect daemon, then fan out independent fetches so each
+  // entry-view tab can render the moment its own data lands. Earlier this
+  // was one Promise.all behind a global "Loading workspace…" placeholder,
+  // which made the slowest endpoint (typically `/api/agents` on cold start)
+  // gate every tab including the ones that don't need agents at all.
   useEffect(() => {
     let cancelled = false;
     (async () => {
       const alive = await daemonIsLive();
       if (cancelled) return;
       setDaemonLive(alive);
-      const [
-        agentList,
-        skillList,
-        dsList,
-        projectList,
-        templateList,
-        promptTemplateList,
-        versionInfo,
+      if (!alive) {
+        // No daemon — clear every loading flag so empty states render
+        // instead of the entry view sitting on indefinite spinners.
+        setAgentsLoading(false);
+        setSkillsLoading(false);
+        setDsLoading(false);
+        setProjectsLoading(false);
+        setPromptTemplatesLoading(false);
+        setDaemonConfigLoaded(true);
+        // Composio hydration also depends on the daemon. With no daemon
+        // we just keep whatever localStorage already held; drop the
+        // skeleton so the Settings → Connectors input reflects state.
+        setComposioConfigLoading(false);
+        return;
+      }
+
+      void fetchAgents().then((list) => {
+        if (cancelled) return;
+        setAgents(list);
+        setAgentsLoading(false);
+      });
+
+      // Functional skills + design templates land independently. Both
+      // gate `skillsLoading` together so the EntryView stops rendering
+      // its loader once both registries respond — neither tab would have
+      // a complete picture if we cleared the flag on the first reply.
+      let functionalReady = false;
+      let templatesReady = false;
+      const maybeClearLoading = () => {
+        if (functionalReady && templatesReady) setSkillsLoading(false);
+      };
+      void fetchSkills().then((list) => {
+        if (cancelled) return;
+        setSkills(list);
+        functionalReady = true;
+        maybeClearLoading();
+      });
+
+      void fetchDesignTemplates().then((list) => {
+        if (cancelled) return;
+        setDesignTemplates(list);
+        templatesReady = true;
+        maybeClearLoading();
+      });
+
+      void fetchDesignSystems().then((list) => {
+        if (cancelled) return;
+        setDesignSystems(list);
+        setDsLoading(false);
+      });
+
+      void listProjects().then((list) => {
+        if (cancelled) return;
+        setProjects(list);
+        setProjectsLoading(false);
+      });
+
+      void listTemplates().then((list) => {
+        if (cancelled) return;
+        setTemplates(list);
+      });
+
+      void fetchPromptTemplates().then((list) => {
+        if (cancelled) return;
+        setPromptTemplates(list);
+        setPromptTemplatesLoading(false);
+      });
+
+      void fetchAppVersionInfo().then((info) => {
+        if (cancelled) return;
+        setAppVersionInfo(info);
+      });
+
+      // Daemon-persisted config + composio config + media provider config land
+      // together so the welcome-modal decision and daemon-backed settings
+      // apply in one merge, avoiding a flash where local-only state is shown
+      // before daemon overrides it.
+      void Promise.all([
+        fetchDaemonConfig(),
+        fetchComposioConfigFromDaemon(),
+        fetchMediaProvidersFromDaemon(),
+      ]).then(([
         daemonConfig,
         daemonComposioConfig,
-      ] = await Promise.all([
-        alive ? fetchAgents() : Promise.resolve([] as AgentInfo[]),
-        alive ? fetchSkills() : Promise.resolve([] as SkillSummary[]),
-        alive
-          ? fetchDesignSystems()
-          : Promise.resolve([] as DesignSystemSummary[]),
-        alive ? listProjects() : Promise.resolve([] as Project[]),
-        alive ? listTemplates() : Promise.resolve([] as ProjectTemplate[]),
-        alive
-          ? fetchPromptTemplates()
-          : Promise.resolve([] as PromptTemplateSummary[]),
-        alive ? fetchAppVersionInfo() : Promise.resolve(null),
-        alive ? fetchDaemonConfig() : Promise.resolve(null),
-        alive ? fetchComposioConfigFromDaemon() : Promise.resolve(null),
-      ]);
-      if (cancelled) return;
-      setAgents(agentList);
-      setSkills(skillList);
-      setDesignSystems(dsList);
-      setProjects(projectList);
-      setTemplates(templateList);
-      setPromptTemplates(promptTemplateList);
-      setAppVersionInfo(versionInfo);
-
-      setConfig((prev) => {
-        // Merge daemon-persisted config — daemon values win for the fields
-        // it tracks so that the choice survives origin/storage resets.
-        const next = mergeDaemonConfig(prev, daemonConfig);
-
-        if (alive) {
+        daemonMediaProvidersResult,
+      ]) => {
+        if (cancelled) return;
+        const daemonMediaProvidersLoaded =
+          daemonMediaProvidersResult.status === 'ok'
+            ? daemonMediaProvidersResult.providers
+            : null;
+        setDaemonMediaProviders(daemonMediaProvidersLoaded);
+        setDaemonMediaProvidersFetchState(daemonMediaProvidersResult.status);
+        setMediaProvidersNotice(
+          daemonMediaProvidersResult.status === 'error'
+            ? t('settings.mediaProviderLoadError')
+            : null,
+        );
+        setConfig((prev) => {
+          const migratedLocalMediaProviders = shouldSyncLocalMediaProvidersToDaemon(
+            prev.mediaProviders,
+            daemonMediaProvidersLoaded,
+          );
+          const next = mergeDaemonMediaProviders(
+            mergeDaemonConfig(prev, daemonConfig),
+            daemonMediaProvidersLoaded,
+          );
           const hasLocalComposioKey = Boolean(next.composio?.apiKey?.trim());
           if (!hasLocalComposioKey && daemonComposioConfig) {
             next.composio = daemonComposioConfig;
           }
-          if (!next.agentId) {
-            const firstAvailable = agentList.find((a) => a.available);
-            if (firstAvailable) next.agentId = firstAvailable.id;
+          saveConfig(next);
+          if (
+            daemonMediaProvidersResult.status === 'ok' &&
+            migratedLocalMediaProviders &&
+            hasAnyConfiguredProvider(next.mediaProviders)
+          ) {
+            void syncMediaProvidersToDaemon(next.mediaProviders, {
+              daemonProviders: daemonMediaProvidersLoaded,
+            });
           }
-          if (!next.designSystemId && dsList.length > 0) {
-            next.designSystemId =
-              dsList.find((d) => d.id === 'default')?.id ?? dsList[0]!.id;
-          }
-        }
-        saveConfig(next);
-        if (alive && hasAnyConfiguredProvider(next.mediaProviders)) {
-          void syncMediaProvidersToDaemon(next.mediaProviders);
-        }
-        // Migrate localStorage prefs to daemon on first boot with the new
-        // endpoint. If daemon already had values the merge above used them;
-        // writing back is idempotent and ensures both sides stay in sync.
-        if (alive) {
+          // Migrate localStorage prefs to daemon on first boot with the new
+          // endpoint. If daemon already had values the merge above used them;
+          // writing back is idempotent and keeps both sides in sync.
           void syncConfigToDaemon(next);
           void syncComposioConfigToDaemon(next.composio);
-        }
 
-        // Pop the onboarding modal only on the first run. Once the user has
-        // saved or skipped past it once, we trust their stored config and
-        // let them re-open Settings explicitly via the env pill.
-        if (!next.onboardingCompleted) {
-          setSettingsWelcome(true);
-          setSettingsOpen(true);
-        }
-        return next;
+          // Pop the onboarding modal only on the first run. Once the user
+          // has saved or skipped past it once, we trust their stored config
+          // and let them re-open Settings explicitly via the env pill. Hold
+          // the welcome modal until the privacy decision is resolved; the
+          // installation id can rotate later without re-opening the banner.
+          if (!next.onboardingCompleted && next.privacyDecisionAt != null) {
+            setSettingsWelcome(true);
+            setSettingsOpen(true);
+          }
+          return next;
+        });
+        setDaemonConfigLoaded(true);
+        // Composio key hydration is part of this same daemon-config
+        // fetch — by the time we land here the daemon has either
+        // returned the saved-key shape (apiKeyConfigured + tail) or
+        // it errored and we kept whatever localStorage held. Either
+        // way it is safe to drop the skeleton.
+        setComposioConfigLoading(false);
       });
-      setBootstrapping(false);
-      // Composio hydration is part of the same Promise.all above — by the
-      // time we land here either the daemon returned the saved-key shape
-      // (apiKeyConfigured + tail) or the daemon was offline and we kept
-      // whatever localStorage held. Either way it is safe to drop the
-      // skeleton: the input now reflects the source of truth.
-      setComposioConfigLoading(false);
     })();
     return () => {
       cancelled = true;
     };
   }, []);
+
+  // Auto-pick the first available agent once both the daemon-stored config
+  // and the agents listing have landed. Splitting this out of bootstrap
+  // avoids racing the local-config initial value against a slow agents
+  // probe — by the time this runs, daemonConfig has already overlaid the
+  // user's previous choice, so we only fill an empty slot.
+  useEffect(() => {
+    if (!daemonConfigLoaded || agentsLoading) return;
+    if (config.agentId) return;
+    const firstAvailable = agents.find((a) => a.available);
+    if (!firstAvailable) return;
+    setConfig((prev) => {
+      if (prev.agentId) return prev;
+      const next: AppConfig = { ...prev, agentId: firstAvailable.id };
+      saveConfig(next);
+      void syncConfigToDaemon(next);
+      return next;
+    });
+  }, [daemonConfigLoaded, agentsLoading, agents, config.agentId]);
+
+  // Auto-pick the default design system the same way — only after daemon
+  // config has merged so we never overwrite a daemon-stored selection.
+  useEffect(() => {
+    if (!daemonConfigLoaded || dsLoading) return;
+    if (config.designSystemId) return;
+    if (designSystems.length === 0) return;
+    const id =
+      designSystems.find((d) => d.id === 'default')?.id ?? designSystems[0]!.id;
+    setConfig((prev) => {
+      if (prev.designSystemId) return prev;
+      const next: AppConfig = { ...prev, designSystemId: id };
+      saveConfig(next);
+      void syncConfigToDaemon(next);
+      return next;
+    });
+  }, [daemonConfigLoaded, dsLoading, designSystems, config.designSystemId]);
 
   // One-shot self-healing migration for pets adopted before the
   // overlay learned atlas-row switching. If the stored pet is a
@@ -305,6 +510,32 @@ export function App() {
     setTemplates(list);
   }, []);
 
+  const handleDeleteTemplate = useCallback(async (id: string) => {
+    const ok = await deleteTemplate(id);
+    if (ok) await refreshTemplates();
+    return ok;
+  }, [refreshTemplates]);
+
+  const reloadMediaProvidersFromDaemon = useCallback(async () => {
+    const result = await fetchMediaProvidersFromDaemon();
+    if (result.status !== 'ok') {
+      setDaemonMediaProvidersFetchState('error');
+      setMediaProvidersNotice(
+        t('settings.mediaProviderLoadError'),
+      );
+      return null;
+    }
+    setDaemonMediaProviders(result.providers);
+    setDaemonMediaProvidersFetchState('ok');
+    setMediaProvidersNotice(null);
+    setConfig((prev) => {
+      const merged = mergeDaemonMediaProviders(prev, result.providers);
+      saveConfig(merged);
+      return merged;
+    });
+    return result.providers;
+  }, []);
+
   /**
    * Autosave-driven persistence path. The settings dialog calls this on
    * every committed edit (via a debounced effect) so localStorage and
@@ -326,18 +557,22 @@ export function App() {
     latestPersistedConfigRef.current = persisted;
     saveConfig(persisted);
     setConfig(persisted);
-    await Promise.all([
-      shouldSyncMediaProvidersOnSave(persisted.mediaProviders, {
+    const shouldSyncMediaProviders =
+      daemonMediaProvidersFetchState === 'ok'
+      && shouldSyncMediaProvidersOnSave(persisted.mediaProviders, {
         force: options?.forceMediaProviderSync,
-      })
+      });
+    await Promise.all([
+      shouldSyncMediaProviders
         ? syncMediaProvidersToDaemon(persisted.mediaProviders, {
             force: options?.forceMediaProviderSync,
+            daemonProviders: daemonMediaProviders,
             throwOnError: options?.forceMediaProviderSync,
           })
         : Promise.resolve(),
       syncConfigToDaemon(persisted),
     ]);
-  }, []);
+  }, [daemonMediaProviders, daemonMediaProvidersFetchState]);
 
   /**
    * Explicit Composio API-key save. Called from the section-local
@@ -419,19 +654,60 @@ export function App() {
   );
 
   const handleCreateProject = useCallback(
-    async (input: CreateInput & { pendingPrompt?: string }) => {
+    async (
+      input: CreateInput & { pendingPrompt?: string; requestId?: string },
+    ) => {
       // Honor an explicit `null` design system — the create panel defaults
       // to "None" for every kind now, and the user expects that to land
       // as a no-design-system project rather than silently inheriting the
       // workspace default.
+      const derivedPendingPrompt =
+      input.pendingPrompt ??
+      (input.metadata?.promptTemplate?.prompt?.trim() || undefined);
+
+      const kind = input.metadata?.kind ?? null;
+      const fidelity = fidelityToTracking(input.metadata?.fidelity ?? null);
+      const creationSource: 'blank' | 'template' | 'zip' | 'folder' =
+        kind === 'template' ? 'template' : 'blank';
       const result = await createProject({
         name: input.name,
         skillId: input.skillId,
         designSystemId: input.designSystemId,
-        pendingPrompt: input.pendingPrompt,
+        pendingPrompt: derivedPendingPrompt,
         metadata: input.metadata,
       });
-      if (!result) return;
+      if (!result) {
+        trackProjectCreateResult(
+          analytics.track,
+          {
+            page: 'home',
+            area: 'create_panel',
+            action_source: 'create_button',
+            project_id: null,
+            project_kind: projectKindToTracking(kind),
+            creation_source: creationSource,
+            fidelity,
+            result: 'failed',
+            error_code: 'CREATE_REQUEST_FAILED',
+          },
+          { requestId: input.requestId },
+        );
+        return;
+      }
+      trackProjectCreateResult(
+        analytics.track,
+        {
+          page: 'home',
+          area: 'create_panel',
+          action_source: 'create_button',
+          project_id: result.project.id,
+          project_kind: projectKindToTracking(kind),
+          creation_source: creationSource,
+          fidelity,
+          result: 'success',
+        },
+        { requestId: input.requestId },
+      );
       setProjects((curr) => [
         result.project,
         ...curr.filter((p) => p.id !== result.project.id),
@@ -442,7 +718,7 @@ export function App() {
         fileName: null,
       });
     },
-    [],
+    [analytics.track],
   );
 
   const handleImportClaudeDesign = useCallback(async (file: File) => {
@@ -470,6 +746,20 @@ export function App() {
     });
   }, []);
 
+  // PR #974: on Electron, the desktop main process owns the picker and
+  // the import POST atomically (`pickAndImport`). The renderer never
+  // sees the path or the HMAC token; it just receives the same
+  // ImportFolderResponse shape that `importFolderProject` would
+  // produce on web, and the App-level state update is identical.
+  const handleImportFolderResponse = useCallback(async (result: import('@open-design/contracts').ImportFolderResponse) => {
+    setProjects((curr) => [result.project, ...curr.filter((p) => p.id !== result.project.id)]);
+    navigate({
+      kind: 'project',
+      projectId: result.project.id,
+      fileName: result.entryFile,
+    });
+  }, []);
+
   const handleOpenProject = useCallback((id: string) => {
     navigate({ kind: 'project', projectId: id, fileName: null });
   }, []);
@@ -487,6 +777,15 @@ export function App() {
     }
   }, [route]);
 
+  const handleRenameProject = useCallback(async (id: string, name: string) => {
+    const trimmed = name.trim();
+    if (!trimmed) return;
+    setProjects((curr) =>
+      curr.map((p) => (p.id === id ? { ...p, name: trimmed } : p)),
+    );
+    void patchProject(id, { name: trimmed });
+  }, []);
+
   const handleBack = useCallback(() => {
     navigate({ kind: 'home' });
   }, []);
@@ -499,7 +798,7 @@ export function App() {
         p.id === projectId ? { ...p, pendingPrompt: undefined } : p,
       ),
     );
-    void patchProject(projectId, { pendingPrompt: undefined });
+    void patchProject(projectId, { pendingPrompt: null });
   }, [route]);
 
   const handleTouchProject = useCallback(() => {
@@ -554,6 +853,28 @@ export function App() {
     setSettingsInitialSection('pet');
     setSettingsOpen(true);
   }, []);
+
+  const openMcpSettings = useCallback(() => {
+    setSettingsWelcome(false);
+    setSettingsInitialSection('mcpClient');
+    setSettingsOpen(true);
+  }, []);
+
+  // Cmd+, (mac) / Ctrl+, (win/linux) opens Settings. Capture phase so we
+  // beat the browser's default Preferences dialog. Platform-gated so
+  // meta/ctrl don't conflict across OS.
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const primary = isMacPlatform() ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;
+      if (primary && !e.shiftKey && !e.altKey && e.key === ',') {
+        if (e.isComposing) return;
+        e.preventDefault();
+        openSettings();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, { capture: true });
+    return () => window.removeEventListener('keydown', onKeyDown, { capture: true });
+  }, [openSettings]);
 
   // Explicit enabled toggle — true = wake, false = tuck. Persists to
   // localStorage so the overlay state survives across reloads. We keep
@@ -610,9 +931,42 @@ export function App() {
     void refreshTemplates();
   }, [route.kind, refreshTemplates]);
 
+  // Existing card grids (DesignsTab, ProjectView), pickers (NewProjectPanel,
+  // ChatComposer mention) all look skills up by id without caring whether
+  // the id resolves to a functional skill or a design template. Pass them
+  // the union so the post-split refactor stays invisible to those callers.
+  const allSkillSummaries = useMemo(
+    () => [...skills, ...designTemplates],
+    [skills, designTemplates],
+  );
   const enabledSkills = useMemo(
-    () => skills.filter((s) => !(config.disabledSkills ?? []).includes(s.id)),
+    () =>
+      allSkillSummaries.filter(
+        (s) => !(config.disabledSkills ?? []).includes(s.id),
+      ),
+    [allSkillSummaries, config.disabledSkills],
+  );
+  // Functional-skills-only enabled subset — what ProjectView's chat
+  // composer @-picker should see. Without this, a skill the user has
+  // disabled in Settings still appears in an existing project's @-mention
+  // popover and can ride along to the daemon via skillIds, breaking the
+  // Library toggle for projects opened on the post-split branch.
+  const enabledFunctionalSkills = useMemo(
+    () =>
+      skills.filter(
+        (s) => !(config.disabledSkills ?? []).includes(s.id),
+      ),
     [skills, config.disabledSkills],
+  );
+  // Templates-only enabled subset — what the EntryView Templates gallery
+  // actually renders. Filtering in App keeps the EntryView prop surface
+  // narrow ("here are the templates the user has not disabled").
+  const enabledDesignTemplates = useMemo(
+    () =>
+      designTemplates.filter(
+        (s) => !(config.disabledSkills ?? []).includes(s.id),
+      ),
+    [designTemplates, config.disabledSkills],
   );
   const enabledDS = useMemo(
     () =>
@@ -631,7 +985,8 @@ export function App() {
           routeFileName={route.kind === 'project' ? route.fileName : null}
           config={config}
           agents={agents}
-          skills={skills}
+          skills={enabledFunctionalSkills}
+          designTemplates={designTemplates}
           designSystems={designSystems}
           daemonLive={daemonLive}
           onModeChange={handleModeChange}
@@ -639,6 +994,7 @@ export function App() {
           onAgentModelChange={handleAgentModelChange}
           onRefreshAgents={refreshAgents}
           onOpenSettings={openSettings}
+          onOpenMcpSettings={openMcpSettings}
           onAdoptPetInline={handleAdoptPet}
           onTogglePet={handleTogglePet}
           onOpenPetSettings={openPetSettings}
@@ -651,20 +1007,27 @@ export function App() {
       ) : (
         <EntryView
           skills={enabledSkills}
+          designTemplates={enabledDesignTemplates}
           designSystems={enabledDS}
           projects={projects}
           templates={templates}
+          onDeleteTemplate={handleDeleteTemplate}
           promptTemplates={promptTemplates}
           defaultDesignSystemId={config.designSystemId}
           config={config}
           agents={agents}
-          loading={bootstrapping}
+          skillsLoading={skillsLoading}
+          designSystemsLoading={dsLoading}
+          projectsLoading={projectsLoading}
+          promptTemplatesLoading={promptTemplatesLoading}
           onCreateProject={handleCreateProject}
           onImportClaudeDesign={handleImportClaudeDesign}
           onImportFolder={handleImportFolder}
+          onImportFolderResponse={handleImportFolderResponse}
           onOpenProject={handleOpenProject}
           onOpenLiveArtifact={handleOpenLiveArtifact}
           onDeleteProject={handleDeleteProject}
+          onRenameProject={handleRenameProject}
           onChangeDefaultDesignSystem={handleChangeDefaultDesignSystem}
           onOpenSettings={openSettings}
           onAdoptPet={openPetSettings}
@@ -704,8 +1067,56 @@ export function App() {
             setSettingsOpen(false);
           }}
           onRefreshAgents={refreshAgents}
+          daemonMediaProviders={daemonMediaProviders}
+          daemonMediaProvidersFetchState={daemonMediaProvidersFetchState}
+          mediaProvidersNotice={mediaProvidersNotice}
+          onReloadMediaProviders={reloadMediaProvidersFromDaemon}
+        />
+      ) : null}
+      <MemoryToast onOpenMemory={() => openSettings('memory')} />
+      {/* First-run privacy consent banner. It waits for daemon config
+          hydration because privacyDecisionAt is daemon-owned and stripped
+          from localStorage. It also yields while Settings is open so the
+          floating banner never intercepts modal interactions. */}
+      {showPrivacyConsent ? (
+        <PrivacyConsentModal
+          onShare={() => {
+            const installationId = generateInstallationIdSafe();
+            void handleConfigPersist({
+              ...latestPersistedConfigRef.current,
+              installationId,
+              privacyDecisionAt: Date.now(),
+              telemetry: { metrics: true, content: true, artifactManifest: false },
+            });
+            // Hand the foreground over to the welcome modal now that the
+            // privacy decision is recorded — bootstrap deferred opening
+            // it while consent was pending.
+            if (!latestPersistedConfigRef.current.onboardingCompleted) {
+              setSettingsWelcome(true);
+              setSettingsOpen(true);
+            }
+          }}
+          onDecline={() => {
+            void handleConfigPersist({
+              ...latestPersistedConfigRef.current,
+              installationId: null,
+              privacyDecisionAt: Date.now(),
+              telemetry: { metrics: false, content: false, artifactManifest: false },
+            });
+            if (!latestPersistedConfigRef.current.onboardingCompleted) {
+              setSettingsWelcome(true);
+              setSettingsOpen(true);
+            }
+          }}
         />
       ) : null}
     </>
   );
+}
+
+function generateInstallationIdSafe(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return `inst-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 }
