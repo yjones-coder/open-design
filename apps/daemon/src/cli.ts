@@ -1992,7 +1992,7 @@ async function resolveMcpLaunchSpec(flags) {
     // daemon not running / unreachable — fall through to the minimal spec
   }
   return {
-    command: 'od',
+    command: 'opendesign',
     args: ['mcp', '--daemon-url', base],
     env: {},
   };
