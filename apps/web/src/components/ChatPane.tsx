@@ -3129,8 +3129,18 @@ function ChatMessageRail({
   useEffect(() => {
     setPreview(null);
     setRetracted(false);
-    setActiveMessageId(userMessages[0]?.message.id ?? null);
-  }, [activeConversationKey, userMessages]);
+    // Seed the active marker to the first user message, but only when it
+    // changes. Deliberately NOT dependent on `userMessages`: streaming
+    // appends a fresh messages array per chunk, so a `userMessages` dep
+    // re-runs this effect on every render and calls setState during the
+    // passive-effect flush — React counts that (nestedPassiveUpdateCount)
+    // and a long run trips "Maximum update depth exceeded". The rAF effect
+    // below re-seeds from the viewport within a frame anyway.
+    setActiveMessageId((current) => {
+      const next = userMessages[0]?.message.id ?? null;
+      return current === next ? current : next;
+    });
+  }, [activeConversationKey]);
 
   // Roll the wheel: keep the active dot at the vertical middle of the track
   // viewport, so the dot column scrolls under the top/bottom fade masks as
@@ -3185,7 +3195,11 @@ function ChatMessageRail({
         .sort((a, b) => a.distance - b.distance)[0];
 
       if (visible) {
-        setActiveMessageId(visible.id);
+        // Idempotent: when the closest message hasn't changed, return the
+        // current value so React bails out instead of scheduling a render.
+        setActiveMessageId((current) =>
+          current === visible.id ? current : visible.id,
+        );
         return;
       }
 
@@ -3197,7 +3211,8 @@ function ChatMessageRail({
         userMessages.length - 1,
         Math.max(0, index),
       );
-      setActiveMessageId(userMessages[boundedIndex]?.message.id ?? null);
+      const next = userMessages[boundedIndex]?.message.id ?? null;
+      setActiveMessageId((current) => (current === next ? current : next));
     };
     const scheduleUpdate = () => {
       if (frame) return;
